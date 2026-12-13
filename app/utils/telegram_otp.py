@@ -3,10 +3,12 @@ Utility untuk Verifikasi Keamanan 2FA via Telegram Bot OTP dan notifikasi keaman
 Mendukung pengiriman OTP 6-digit dengan batas kedaluwarsa 60 detik (1 menit).
 """
 from datetime import datetime, timedelta
+import html
 import json
 import logging
 import os
-import random
+import secrets
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 # Token Bot Telegram diambil dari environment variable (jangan hardcoded)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OTP_EXPIRY_SECONDS = 60  # Tepat 1 menit
+OTP_RESEND_COOLDOWN_SECONDS = 20
 
 
 def _get_bot_token():
@@ -29,10 +32,10 @@ def is_telegram_configured():
 
 def generate_otp_code(length=6):
     """Menghasilkan kode OTP acak numerik 6 digit."""
-    return "".join(str(random.randint(0, 9)) for _ in range(length))
+    return f"{secrets.randbelow(10 ** length):0{length}d}"
 
 
-def send_telegram_message(chat_id, text):
+def send_telegram_message(chat_id, text, parse_mode="Markdown"):
     """Mengirim pesan teks ke pengguna Telegram via Bot API.
 
     Mengembalikan tuple (success: bool, message: str) agar kompatibel
@@ -47,8 +50,9 @@ def send_telegram_message(chat_id, text):
     payload = {
         "chat_id": str(chat_id),
         "text": text,
-        "parse_mode": "Markdown",
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
 
     try:
         data = urllib.parse.urlencode(payload).encode("utf-8")
@@ -58,9 +62,20 @@ def send_telegram_message(chat_id, text):
             if res_data.get("ok"):
                 return True, "Pesan berhasil dikirim"
             return False, res_data.get("description", "Gagal mengirim pesan Telegram")
-    except Exception as e:
-        logger.exception("Gagal menghubungi Telegram Bot API: %s", e)
-        return False, str(e)
+    except urllib.error.HTTPError as e:
+        try:
+            response_data = json.loads(e.read().decode("utf-8"))
+            detail = response_data.get("description", f"Telegram HTTP {e.code}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            detail = f"Telegram HTTP {e.code}"
+        logger.warning("Telegram menolak pesan (HTTP %s): %s", e.code, detail)
+        return False, detail
+    except urllib.error.URLError as e:
+        logger.warning("Telegram tidak dapat dihubungi: %s", e.reason)
+        return False, "Layanan Telegram tidak dapat dihubungi."
+    except (TimeoutError, OSError, json.JSONDecodeError) as e:
+        logger.warning("Permintaan Telegram gagal: %s", type(e).__name__)
+        return False, "Layanan Telegram tidak dapat dihubungi."
 
 
 def sync_telegram_user_info(user):
@@ -103,24 +118,29 @@ def send_otp_to_user(user):
         sync_telegram_user_info(user)
 
     otp = generate_otp_code(6)
-    expires_at = datetime.utcnow() + timedelta(seconds=OTP_EXPIRY_SECONDS)
-
-    user.otp_code = otp
-    user.otp_expires_at = expires_at
-    if hasattr(user, "otp_failed_attempts"):
-        user.otp_failed_attempts = 0
-
-    display_name = user.name or "Pengguna"
+    display_name = html.escape(user.name or "Pengguna")
     pesan = (
-        f"🔐 *KODE VERIFIKASI KEAMANAN (OTP)*\n"
+        f"🔐 <b>KODE VERIFIKASI KEAMANAN (OTP)</b>\n"
         f"Sistem AssetLifecycle Telkom\n\n"
-        f"Halo *{display_name}*,\n"
+        f"Halo <b>{display_name}</b>,\n"
         f"Gunakan kode verifikasi berikut untuk menyelesaikan proses login Anda:\n\n"
-        f"👉 *`{otp}`* 👈\n\n"
-        f"⏱ *Masa Berlaku:* 60 detik (1 menit)\n"
-        f"⚠️ *Peringatan Keamanan:* Jangan membagikan kode rahasia ini kepada siapa pun, "
+        f"👉 <code>{otp}</code> 👈\n\n"
+        f"⏱ <b>Masa Berlaku:</b> 60 detik (1 menit)\n"
+        f"⚠️ <b>Peringatan Keamanan:</b> Jangan membagikan kode rahasia ini kepada siapa pun, "
         f"termasuk pihak yang mengaku staf Telkom."
     )
 
-    success, msg = send_telegram_message(user.telegram_chat_id, pesan)
-    return success, otp if success else msg
+    success, msg = send_telegram_message(
+        user.telegram_chat_id,
+        pesan,
+        parse_mode="HTML",
+    )
+    if not success:
+        return False, msg
+
+    user.otp_code = otp
+    user.otp_expires_at = datetime.utcnow() + timedelta(seconds=OTP_EXPIRY_SECONDS)
+    if user.otp_failed_attempts is None:
+        user.otp_failed_attempts = 0
+
+    return True, otp

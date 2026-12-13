@@ -12,17 +12,51 @@ Rute yang tersedia:
 """
 from datetime import datetime, timedelta
 import logging
-from flask import Blueprint, render_template, request, redirect, url_for, flash, jsonify, make_response
+import secrets
+from flask import (
+    Blueprint,
+    current_app,
+    flash,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from flask_login import login_user, logout_user, login_required, current_user
 
 from ...extensions import db
 from ...models import User
 from ...utils.decorators import role_required
-from ...utils.telegram_otp import send_otp_to_user, send_telegram_message, is_telegram_configured
+from ...utils.telegram_otp import (
+    OTP_EXPIRY_SECONDS,
+    OTP_RESEND_COOLDOWN_SECONDS,
+    is_telegram_configured,
+    send_otp_to_user,
+    send_telegram_message,
+)
 
 logger = logging.getLogger(__name__)
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/auth", template_folder="../../templates/auth")
+
+
+def _otp_resend_cooldown_remaining(user, now):
+    if not user.otp_code or not user.otp_expires_at:
+        return 0
+
+    sent_at = user.otp_expires_at - timedelta(seconds=OTP_EXPIRY_SECONDS)
+    elapsed = (now - sent_at).total_seconds()
+    return max(0, OTP_RESEND_COOLDOWN_SECONDS - int(elapsed))
+
+
+def _telegram_display(user):
+    if user.telegram_username:
+        username = user.telegram_username.strip()
+        return username if username.startswith("@") else f"@{username}"
+    return user.name or "terdaftar Anda"
 
 
 @auth_bp.route("/login", methods=["GET"])
@@ -64,6 +98,8 @@ def api_login():
     data = request.get_json(force=True) or {}
     email = data.get("email", "").strip()
     password = data.get("password", "")
+    session.pop("otp_pending_user_id", None)
+    session.pop("otp_pending_remember", None)
 
     user = User.query.filter_by(email=email).first()
 
@@ -91,43 +127,57 @@ def api_login():
             user.otp_failed_attempts = 0
             db.session.commit()
 
-    # Cek apakah user memiliki integrasi Telegram 2FA aktif dan token bot Telegram tersedia
-    if user.telegram_chat_id and is_telegram_configured():
-        success, otp_res = send_otp_to_user(user)
-        if success:
-            db.session.commit()
-            if user.telegram_username:
-                tg = user.telegram_username.strip()
-                telegram_display = tg if tg.startswith("@") else f"@{tg}"
-            elif user.name:
-                telegram_display = user.name
-            else:
-                telegram_display = "terdaftar Anda"
-            return jsonify(
-                success=True,
-                requires_otp=True,
-                email=user.email,
-                telegram_display=telegram_display,
-                expires_in=60,
-                message="Kode verifikasi OTP 6-digit telah dikirimkan ke Telegram Anda."
-            )
-        else:
-            return jsonify(
-                success=False,
-                message=f"Gagal mengirimkan kode OTP ke Telegram ({otp_res}). Pastikan bot Telegram aktif."
-            ), 500
+    if not (user.telegram_chat_id or "").strip():
+        return jsonify(
+            success=False,
+            telegram_setup_required=True,
+            message="Akun Telegram belum terhubung. Hubungi Admin untuk menghubungkan akun sebelum login."
+        ), 403
 
-    # Fallback untuk user tanpa Telegram 2FA
-    login_user(user, remember=data.get("remember", False))
-    user_dict = {
-        "id": user.user_id,
-        "name": user.name,
-        "email": user.email,
-        "role": user.role,
-        "district": user.district,
-        "avatar_url": user.avatar_url or "",
-    }
-    return jsonify(success=True, redirect="/", user=user_dict)
+    if not is_telegram_configured():
+        current_app.logger.error("TELEGRAM_BOT_TOKEN belum dikonfigurasi; login OTP ditolak.")
+        return jsonify(
+            success=False,
+            message="Layanan OTP belum dikonfigurasi. Silakan hubungi Admin."
+        ), 503
+
+    cooldown_remaining = _otp_resend_cooldown_remaining(user, now)
+    if cooldown_remaining:
+        session["otp_pending_user_id"] = user.user_id
+        session["otp_pending_remember"] = bool(data.get("remember", False))
+        return jsonify(
+            success=True,
+            requires_otp=True,
+            email=user.email,
+            telegram_display=_telegram_display(user),
+            expires_in=max(1, int((user.otp_expires_at - now).total_seconds())),
+            message="Kode OTP sebelumnya masih berlaku. Gunakan kode yang telah dikirim."
+        )
+
+    user.otp_code = None
+    user.otp_expires_at = None
+    db.session.commit()
+
+    success, otp_res = send_otp_to_user(user)
+    if not success:
+        db.session.rollback()
+        return jsonify(
+            success=False,
+            message=f"Gagal mengirimkan kode OTP ke Telegram: {otp_res}"
+        ), 502
+
+    db.session.commit()
+    session["otp_pending_user_id"] = user.user_id
+    session["otp_pending_remember"] = bool(data.get("remember", False))
+
+    return jsonify(
+        success=True,
+        requires_otp=True,
+        email=user.email,
+        telegram_display=_telegram_display(user),
+        expires_in=OTP_EXPIRY_SECONDS,
+        message="Kode verifikasi OTP 6-digit telah dikirimkan ke Telegram Anda."
+    )
 
 
 @auth_bp.route("/verify-otp-api", methods=["POST"], endpoint="api_verify_otp")
@@ -138,14 +188,42 @@ def api_verify_otp():
     data = request.get_json(force=True) or {}
     email = data.get("email", "").strip()
     otp_input = str(data.get("otp", "")).strip()
-    remember = data.get("remember", False)
 
     if not email or not otp_input:
         return jsonify(success=False, message="Email dan kode OTP wajib diisi."), 400
 
-    user = User.query.filter_by(email=email).first()
+    pending_user_id = session.get("otp_pending_user_id")
+    if not pending_user_id:
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Sesi verifikasi berakhir. Silakan masuk kembali."
+        ), 403
+
+    user = User.query.filter_by(
+        user_id=pending_user_id,
+        email=email,
+    ).first()
     if not user:
-        return jsonify(success=False, message="Pengguna tidak ditemukan."), 404
+        session.pop("otp_pending_user_id", None)
+        session.pop("otp_pending_remember", None)
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Sesi verifikasi tidak valid. Silakan masuk kembali."
+        ), 403
+
+    if user.status != "aktif":
+        user.otp_code = None
+        user.otp_expires_at = None
+        db.session.commit()
+        session.pop("otp_pending_user_id", None)
+        session.pop("otp_pending_remember", None)
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Akun tidak lagi aktif. Hubungi Admin."
+        ), 403
 
     now = datetime.utcnow()
 
@@ -179,7 +257,7 @@ def api_verify_otp():
         ), 400
 
     # 3. Cek kecocokan OTP
-    if user.otp_code.strip() != otp_input:
+    if not secrets.compare_digest(user.otp_code.strip(), otp_input):
         current_attempts = (user.otp_failed_attempts or 0) + 1
         user.otp_failed_attempts = current_attempts
 
@@ -230,6 +308,8 @@ def api_verify_otp():
     user.otp_locked_until = None
     db.session.commit()
 
+    remember = bool(session.pop("otp_pending_remember", False))
+    session.pop("otp_pending_user_id", None)
     login_user(user, remember=remember)
     user_dict = {
         "id": user.user_id,
@@ -247,10 +327,39 @@ def api_resend_otp():
     """Mengirim ulang kode OTP baru ke Telegram jika kode sebelumnya kedaluwarsa."""
     data = request.get_json(force=True) or {}
     email = data.get("email", "").strip()
+    pending_user_id = session.get("otp_pending_user_id")
 
-    user = User.query.filter_by(email=email).first()
+    if not email or not pending_user_id:
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Sesi verifikasi berakhir. Silakan masuk kembali."
+        ), 403
+
+    user = User.query.filter_by(
+        user_id=pending_user_id,
+        email=email,
+    ).first()
     if not user:
-        return jsonify(success=False, message="Pengguna tidak ditemukan."), 404
+        session.pop("otp_pending_user_id", None)
+        session.pop("otp_pending_remember", None)
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Sesi verifikasi tidak valid. Silakan masuk kembali."
+        ), 403
+
+    if user.status != "aktif":
+        user.otp_code = None
+        user.otp_expires_at = None
+        db.session.commit()
+        session.pop("otp_pending_user_id", None)
+        session.pop("otp_pending_remember", None)
+        return jsonify(
+            success=False,
+            restart_login=True,
+            message="Akun tidak lagi aktif. Hubungi Admin."
+        ), 403
 
     now = datetime.utcnow()
     # Cek apakah akun sedang freeze
@@ -270,18 +379,42 @@ def api_resend_otp():
             user.otp_failed_attempts = 0
             db.session.commit()
 
-    if not user.telegram_chat_id:
-        return jsonify(success=False, message="Pengguna belum menautkan Telegram."), 400
+    if not (user.telegram_chat_id or "").strip():
+        return jsonify(
+            success=False,
+            telegram_setup_required=True,
+            message="Akun Telegram belum terhubung. Hubungi Admin."
+        ), 403
+
+    if not is_telegram_configured():
+        current_app.logger.error("TELEGRAM_BOT_TOKEN belum dikonfigurasi; resend OTP ditolak.")
+        return jsonify(
+            success=False,
+            message="Layanan OTP belum dikonfigurasi. Silakan hubungi Admin."
+        ), 503
+
+    cooldown_remaining = _otp_resend_cooldown_remaining(user, now)
+    if cooldown_remaining:
+        return jsonify(
+            success=False,
+            retry_after=cooldown_remaining,
+            message=f"Tunggu {cooldown_remaining} detik sebelum meminta kode OTP baru."
+        ), 429
+
+    user.otp_code = None
+    user.otp_expires_at = None
+    db.session.commit()
 
     success, otp_res = send_otp_to_user(user)
     if success:
         db.session.commit()
         return jsonify(
             success=True,
-            expires_in=60,
+            expires_in=OTP_EXPIRY_SECONDS,
             message="Kode OTP baru 6-digit berhasil dikirimkan ke Telegram Anda."
         )
-    return jsonify(success=False, message=f"Gagal mengirim ulang OTP: {otp_res}"), 500
+    db.session.rollback()
+    return jsonify(success=False, message=f"Gagal mengirim ulang OTP: {otp_res}"), 502
 
 
 
