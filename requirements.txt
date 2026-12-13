@@ -4,3 +4,5 @@ Flask-Migrate
 Flask-Login
 openpyxl
 qrcode[pil]
+psycopg[binary]
+python-dotenv
