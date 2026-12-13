@@ -146,7 +146,15 @@ class TestDirectModuleMutation(unittest.TestCase):
         cls.sfp_type_id = sfp_type.module_type_id
 
     def login(self, email, password):
-        return self.client.post("/auth/login-api", json={"email": email, "password": password})
+        with self.app.app_context():
+            user = User.query.filter_by(email=email).first()
+            self.assertIsNotNone(user)
+            self.assertTrue(user.check_password(password))
+            user_id = str(user.user_id)
+
+        with self.client.session_transaction() as session:
+            session["_user_id"] = user_id
+            session["_fresh"] = True
 
     def logout(self):
         return self.client.get("/auth/logout", follow_redirects=True)

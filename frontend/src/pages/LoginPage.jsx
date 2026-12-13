@@ -39,7 +39,7 @@ export default function LoginPage() {
       .catch(() => {});
   }, []);
 
-  // Countdown timer pembekuan akun (freeze 15 menit jika salah OTP 3 kali)
+  // Countdown timer pembekuan akun (freeze 5 menit jika salah OTP 3 kali)
   useEffect(() => {
     if (frozenSeconds <= 0) return;
 
@@ -84,45 +84,23 @@ export default function LoginPage() {
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json();
-      if (data.success) {
-        if (data.requires_otp) {
-          // Lanjut ke Step 2: Verifikasi OTP 60 Detik Telegram
-          setStep("otp");
-          setTelegramDisplay(data.telegram_display || "@asset_telkom_otp_bot");
-          setCountdown(data.expires_in || 60);
-          setFrozenSeconds(0);
-          setOtp(["", "", "", "", "", ""]);
-          setError("");
-          setTimeout(() => {
-            if (otpInputRefs.current[0]) {
-              otpInputRefs.current[0].focus();
-            }
-          }, 100);
-          return;
-        }
-
-        // Direct login jika tidak ada 2FA
-        if (data.user) {
-          try {
-            localStorage.setItem("cached_user", JSON.stringify(data.user));
-          } catch {}
-        }
-        try {
-          const savedTheme = localStorage.getItem("asset-app-theme") || "dark";
-          if (savedTheme === "dark") {
-            document.documentElement.classList.add("dark");
-            document.documentElement.classList.remove("light");
-          } else {
-            document.documentElement.classList.remove("dark");
-            document.documentElement.classList.add("light");
+      if (data.success && data.requires_otp) {
+        setStep("otp");
+        setTelegramDisplay(data.telegram_display || "@asset_telkom_otp_bot");
+        setCountdown(data.expires_in || 60);
+        setFrozenSeconds(0);
+        setOtp(["", "", "", "", "", ""]);
+        setError("");
+        setTimeout(() => {
+          if (otpInputRefs.current[0]) {
+            otpInputRefs.current[0].focus();
           }
-        } catch {}
-        window.location.href = data.redirect || "/";
+        }, 100);
       } else {
         if (data.frozen) {
           setFrozenSeconds(data.remaining_seconds || 5 * 60);
         }
-        setError(data.message || "Email atau kata sandi salah.");
+        setError(data.message || "Login harus diselesaikan dengan verifikasi OTP.");
       }
     } catch {
       setError("Terjadi gangguan koneksi ke server. Silakan coba lagi.");
@@ -166,6 +144,12 @@ export default function LoginPage() {
         } catch {}
         window.location.href = data.redirect || "/";
       } else {
+        if (data.restart_login) {
+          setStep("login");
+          setOtp(["", "", "", "", "", ""]);
+          setCountdown(60);
+          setFrozenSeconds(0);
+        }
         if (data.frozen) {
           setFrozenSeconds(data.remaining_seconds || 5 * 60);
           setOtp(["", "", "", "", "", ""]);
@@ -199,6 +183,12 @@ export default function LoginPage() {
           otpInputRefs.current[0].focus();
         }
       } else {
+        if (data.restart_login) {
+          setStep("login");
+          setOtp(["", "", "", "", "", ""]);
+          setCountdown(60);
+          setFrozenSeconds(0);
+        }
         if (data.frozen) {
           setFrozenSeconds(data.remaining_seconds || 5 * 60);
         }

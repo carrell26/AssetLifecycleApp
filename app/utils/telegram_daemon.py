@@ -11,6 +11,7 @@ import logging
 import os
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -37,6 +38,10 @@ def _telegram_worker(token):
             with urllib.request.urlopen(req, timeout=20) as response:
                 res_data = json.loads(response.read().decode("utf-8"))
                 if not res_data.get("ok"):
+                    logger.warning(
+                        "[Telegram Bot Daemon] Polling API rejected the request: %s",
+                        res_data.get("description", "unknown Telegram API error"),
+                    )
                     time.sleep(2)
                     continue
 
@@ -83,9 +88,22 @@ def _telegram_worker(token):
                             logger.info("[Telegram Bot Daemon] Replied to %s (%s) successfully.", full_name, chat_id)
                     except Exception as err:
                         logger.warning("[Telegram Bot Daemon] Error sending to %s: %s", chat_id, err)
-        except Exception as err:
-            # Jika timeout getUpdates, gangguan jaringan, atau error API sementara, jangan hentikan Flask
-            logger.debug("[Telegram Bot Daemon] Polling error (retrying): %s", err)
+        except urllib.error.HTTPError as err:
+            if err.code == 409:
+                logger.error(
+                    "[Telegram Bot Daemon] Polling conflict: another process may be using getUpdates for this bot token."
+                )
+            else:
+                logger.warning(
+                    "[Telegram Bot Daemon] Polling HTTP error: %s",
+                    err.code,
+                )
+            time.sleep(5)
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
+            logger.warning(
+                "[Telegram Bot Daemon] Polling unavailable; retrying (%s).",
+                type(err).__name__,
+            )
             time.sleep(5)
 
 

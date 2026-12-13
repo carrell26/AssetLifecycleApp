@@ -1,4 +1,5 @@
 import os
+import secrets
 
 from flask import Flask
 from .extensions import db, migrate
@@ -6,6 +7,14 @@ from .extensions import db, migrate
 
 def create_app(test_config=None):
     app = Flask(__name__)
+
+    secret_key = os.environ.get("SECRET_KEY")
+    if not secret_key:
+        secret_key = secrets.token_urlsafe(32)
+        if not (test_config and test_config.get("TESTING")):
+            app.logger.warning(
+                "SECRET_KEY is not configured; set a persistent secret for deployments."
+            )
 
     database_url = os.environ.get("DATABASE_URL", "sqlite:///database.db")
     if database_url.startswith("postgres://"):
@@ -19,7 +28,7 @@ def create_app(test_config=None):
 
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-    app.config["SECRET_KEY"] = "ganti-dengan-secret-key-yang-aman"
+    app.config["SECRET_KEY"] = secret_key
 
     if test_config:
         app.config.update(test_config)
@@ -272,11 +281,11 @@ def create_app(test_config=None):
             response.headers["Expires"] = "0"
         return response
 
-    # Jalankan Telegram Bot Auto-Responder Daemon
-    try:
-        from .utils.telegram_daemon import start_telegram_daemon
-        start_telegram_daemon()
-    except Exception as e:
-        app.logger.warning("Gagal memulai Telegram daemon: %s", e)
+    if not app.testing:
+        try:
+            from .utils.telegram_daemon import start_telegram_daemon
+            start_telegram_daemon()
+        except Exception as e:
+            app.logger.warning("Gagal memulai Telegram daemon: %s", e)
 
     return app
